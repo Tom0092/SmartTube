@@ -230,6 +230,7 @@ final class SabrMediaPeriod
         if (trackEmsgHandler != null) {
             trackEmsgHandler.release();
         }
+        stream.getChunkSource().release();
     }
 
     /**

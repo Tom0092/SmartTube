@@ -73,6 +73,7 @@ public class ExoMediaSourceFactory {
     private TrackErrorFixer mTrackErrorFixer;
     private DataSource.Factory mMediaDataSourceFactory;
     private DataSource.Factory mSabrMediaDataSourceFactory;
+    private DataSource.Factory mSabrPrefetchDataSourceFactory;
 
     /**
      * At the process start, before any video's formats are fetched: a live stream whose formats have no URLs is asked its head over
@@ -384,7 +385,7 @@ public class ExoMediaSourceFactory {
 
     @NonNull
     private SabrChunkSource.Factory getSabrChunkSourceFactory() {
-        return new DefaultSabrChunkSource.Factory(getSabrMediaDataSourceFactory(), MAX_SEGMENTS_PER_LOAD);
+        return new DefaultSabrChunkSource.Factory(getSabrMediaDataSourceFactory(), getSabrPrefetchDataSourceFactory(), MAX_SEGMENTS_PER_LOAD);
     }
 
     @NonNull
@@ -403,6 +404,18 @@ public class ExoMediaSourceFactory {
         }
 
         return mSabrMediaDataSourceFactory;
+    }
+
+    /**
+     * Always OkHttp: it opens a connection for each response (HTTP/1.1, see OkHttpCommons#fixStreamResetError). Cronet has them all share
+     * one (HTTP/3), and what's asked for ahead takes from the player's own (2026-12-20).
+     */
+    private DataSource.Factory getSabrPrefetchDataSourceFactory() {
+        if (mSabrPrefetchDataSourceFactory == null) {
+            mSabrPrefetchDataSourceFactory = buildOkHttpDataSourceFactory(null, SABR_READ_TIMEOUT_MS);
+        }
+
+        return mSabrPrefetchDataSourceFactory;
     }
 
     private DataSource.Factory getMediaDataSourceFactory() {

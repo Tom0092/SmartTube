@@ -79,4 +79,7 @@ public interface SabrChunkSource extends ChunkSource {
    * @param trackSelection The new track selection instance. Must be equivalent to the previous one.
    */
   void updateTrackSelection(TrackSelection trackSelection);
+
+  /** Called once the stream that used the source is released: nothing is asked of it any more. */
+  void release();
 }
