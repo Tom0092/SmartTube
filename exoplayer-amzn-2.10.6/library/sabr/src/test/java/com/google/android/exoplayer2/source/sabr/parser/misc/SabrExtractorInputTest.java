@@ -17,6 +17,7 @@ import com.google.android.exoplayer2.source.sabr.parser.ump.UMPPartId;
 import com.google.android.exoplayer2.source.sabr.protos.misc.FormatId;
 import com.google.android.exoplayer2.source.sabr.protos.videostreaming.FormatInitializationMetadata;
 import com.google.android.exoplayer2.source.sabr.protos.videostreaming.MediaHeader;
+import com.google.android.exoplayer2.source.sabr.protos.videostreaming.NextRequestPolicy;
 import com.google.android.exoplayer2.source.sabr.protos.videostreaming.SabrError;
 import com.google.android.exoplayer2.source.sabr.protos.videostreaming.StreamProtectionStatus;
 import com.google.android.exoplayer2.source.sabr.protos.videostreaming.StreamProtectionStatus.Status;
@@ -241,6 +242,84 @@ public class SabrExtractorInputTest {
 
         assertArrayEquals(expected, readAll(sabrStream, response));
         assertEquals(response.getLength(), response.getPosition());
+    }
+
+    /**
+     * The rest is asked for on its own (see SabrVodPrefetcher)
+     */
+    @Test
+    public void aMediaResponseEndsBeforeTheSegmentPastItsEnd() throws Exception {
+        SabrStream sabrStream = newStream();
+        sabrStream.setResponseEndMs(9_980); // the second one's end, about
+        SabrExtractorInput input = new SabrExtractorInput(sabrStream);
+        FakeExtractorInput response = new FakeExtractorInput.Builder().setData(segmentsResponse(true, 1, 4)).build();
+        input.init(response);
+
+        assertEquals(2, readSegments(input));
+        assertTrue(response.getPosition() < response.getLength());
+        assertEquals(C.RESULT_END_OF_INPUT, input.read(new byte[1], 0, 1)); // still
+        assertEquals(2, sabrStream.getInitializedFormat(ITAG).getSequenceNumber()); // the next request is for the third
+        input.dispose();
+
+        sabrStream.setResponseEndMs(Long.MAX_VALUE);
+        input.init(new FakeExtractorInput.Builder().setData(segmentsResponse(true, 3, 4)).build());
+        assertEquals(4, readSegments(input));
+    }
+
+    /**
+     * Its connection is used again, which one cut isn't
+     */
+    @Test
+    public void aMediaResponseThatEndsThereItselfIsReadWhole() throws Exception {
+        SabrStream sabrStream = newStream();
+        sabrStream.setResponseEndMs(9_980);
+        SabrExtractorInput input = new SabrExtractorInput(sabrStream);
+        FakeExtractorInput response = new FakeExtractorInput.Builder().setData(segmentsResponse(true, 1, 2)).build();
+        input.init(response);
+
+        assertEquals(2, readSegments(input));
+        assertEquals(response.getLength(), response.getPosition());
+    }
+
+    /**
+     * The next request would send the cookie of the one before
+     */
+    @Test
+    public void aMediaResponseDoesntEndBeforeItsPolicyCame() throws Exception {
+        SabrStream sabrStream = newStream();
+        sabrStream.setResponseEndMs(9_980);
+        SabrExtractorInput input = new SabrExtractorInput(sabrStream);
+        input.init(new FakeExtractorInput.Builder().setData(segmentsResponse(false, 1, 4)).build());
+
+        assertEquals(4, readSegments(input));
+    }
+
+    /**
+     * Media segments of 5 s, each with 6 bytes
+     */
+    private static byte[] segmentsResponse(boolean withPolicy, int first, int count) throws Exception {
+        FormatId formatId = FormatId.newBuilder().setItag(ITAG).build();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        if (withPolicy) {
+            part(out, UMPPartId.NEXT_REQUEST_POLICY, NextRequestPolicy.newBuilder().setBackoffTimeMs(0).build().toByteArray());
+        }
+        out.write(formatResponse(false));
+        for (int i = first; i < first + count; i++) {
+            segment(out, MediaHeader.newBuilder().setHeaderId(i).setFormatId(formatId).setItag(ITAG).setSequenceNumber(i)
+                    .setStartMs((i - 1) * 5_000).setDurationMs(5_000).setContentLength(MEDIA_DATA.length).build(), i, MEDIA_DATA);
+        }
+        return out.toByteArray();
+    }
+
+    /**
+     * @return the media segments the response gave
+     */
+    private static int readSegments(SabrExtractorInput input) throws Exception {
+        int size = 0;
+        for (int read; (read = input.read(new byte[16], 0, 16)) != C.RESULT_END_OF_INPUT; ) {
+            size += read;
+        }
+        return (size - INIT_DATA.length) / MEDIA_DATA.length;
     }
 
     private static final int ITAG = 315;

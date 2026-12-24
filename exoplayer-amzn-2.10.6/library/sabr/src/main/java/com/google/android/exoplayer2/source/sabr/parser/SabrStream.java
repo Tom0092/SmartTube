@@ -123,6 +123,18 @@ public class SabrStream {
      * init segment (see SabrExtractorInput)
      */
     private volatile boolean isInitRequest;
+    /**
+     * Where the player's media response ends, in the media's time (see #setResponseEndMs)
+     */
+    private volatile long responseEndMs = Long.MAX_VALUE;
+    /**
+     * Where the last segment of the response being read ended, -1 before the first. On the loader's thread.
+     */
+    private long segmentEndMs = -1;
+    /**
+     * The response being read was read up to #responseEndMs: the rest of it isn't
+     */
+    private boolean isResponseEnded;
     @Nullable private volatile IOException responseError;
     @Nullable private static volatile BackoffListener backoffListener;
     @Nullable private static volatile ProtectionStatusListener protectionStatusListener;
@@ -276,10 +288,17 @@ public class SabrStream {
         SabrPart result = null;
 
         try {
-            while (result == null && (multiResult == null || multiResult.isEmpty())) {
+            while (result == null && (multiResult == null || multiResult.isEmpty()) && !isResponseEnded) {
                 UMPPart part = nextKnownUMPPart(extractorInput);
 
                 if (part == null) {
+                    break;
+                }
+
+                // Not at the segment's end already: a response that ends there itself keeps its connection for the next request. Nor
+                // before its NextRequestPolicy: the next request sends its cookie.
+                if (part.partId == UMPPartId.MEDIA_HEADER && segmentEndMs >= responseEndMs && !isInitRequest && hasResponsePolicy()) {
+                    isResponseEnded = true;
                     break;
                 }
 
@@ -301,6 +320,9 @@ public class SabrStream {
             MediaSegmentDataSabrPart data = (MediaSegmentDataSabrPart) result;
             segmentItag = data.formatId.getItag();
             segmentSequenceNumber = data.sequenceNumber;
+        } else if (result instanceof MediaSegmentEndSabrPart && !((MediaSegmentEndSabrPart) result).isInitSegment) {
+            MediaSegmentEndSabrPart end = (MediaSegmentEndSabrPart) result;
+            segmentEndMs = end.startTimeMs + end.durationMs;
         }
 
         return result != null ? result : multiResult != null && !multiResult.isEmpty() ? multiResult.remove(0) : null;
@@ -372,6 +394,8 @@ public class SabrStream {
      */
     public void onResponseStart() {
         processor.onResponseStart();
+        segmentEndMs = -1;
+        isResponseEnded = false;
         responseStartPolicyCount = nextRequestPolicyCount;
         initResponseParts = isInitRequest ? new StringBuilder() : null;
         initResponseMediaParts = 0;
@@ -523,6 +547,16 @@ public class SabrStream {
 
     public void setInitRequest(boolean isInitRequest) {
         this.isInitRequest = isInitRequest;
+    }
+
+    /**
+     * The next media response is read up to the segment that ends at this time or later. What it holds after that isn't read, but asked for
+     * on its own (see SabrVodPrefetcher): how much a response holds is the server's choice, and differs between sessions.
+     *
+     * @param responseEndMs Long.MAX_VALUE to read all of it
+     */
+    public void setResponseEndMs(long responseEndMs) {
+        this.responseEndMs = responseEndMs;
     }
 
     public boolean isInitRequest() {

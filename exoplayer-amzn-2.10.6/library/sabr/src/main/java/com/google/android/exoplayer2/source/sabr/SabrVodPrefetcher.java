@@ -42,10 +42,11 @@ final class SabrVodPrefetcher {
      */
     static final long MAX_AHEAD_US = 30_000_000;
     /**
-     * A response holds whole segments until there's more than this much media after the time asked for (2026-12-20, with segments of 3 to
-     * 7 s). Of a video with segments of exactly 5 s, it's two.
+     * A response is read until there's more than this much media after the time asked for, in whole segments. Of a video with segments of
+     * exactly 5 s, it's two. That's all the server sent till 2026-12-22. From the day after, it sent 17 to 22 s in most sessions: such a
+     * response is ended early (see SabrStream#setResponseEndMs), else it would hold what's asked for ahead too.
      */
-    private static final long RESPONSE_DURATION_US = 5_000_000;
+    static final long RESPONSE_DURATION_US = 5_000_000;
     /**
      * One response at a time is plenty when it comes this many times faster than the video plays, at up to twice the speed
      */
@@ -76,10 +77,10 @@ final class SabrVodPrefetcher {
      */
     private static final int MAX_FREE_BYTES = 8 * 1024 * 1024;
     /**
-     * A load waits for the player to read this long at most: its own response takes 10 to 15 s. A paused player's buffer is full, and the
-     * server wouldn't keep the connection.
+     * A load waits for the player to read this long at most: its own response takes 10 to 15 s, up to 25 s in the most demanding scenes,
+     * while an easy scene after it is there in 5 s. A paused player's buffer is full, and the server wouldn't keep the connection.
      */
-    private static final long MAX_HOLD_MS = 20_000;
+    private static final long MAX_HOLD_MS = 40_000;
     /**
      * The player waits for the next bytes of a response asked for ahead at most this long: a read times out after 4 s (see
      * ExoMediaSourceFactory)
@@ -117,7 +118,7 @@ final class SabrVodPrefetcher {
             if (next.sequenceNumber == sequenceNumber) {
                 current = next;
             } else {
-                // The response before held more segments than it should have (see getNextResponseIndex): don't load them twice
+                // The response before wasn't ended where this one begins (see SabrStream#setResponseEndMs): don't load segments twice
                 Log.w(TAG, "Segment " + next.sequenceNumber + " asked for ahead isn't needed");
                 next.cancel();
                 speed.pause();
@@ -145,11 +146,28 @@ final class SabrVodPrefetcher {
     }
 
     /**
+     * @param videoBitrate what the next segments need (see getBitrate)
+     * @return whether the player's own response ends after RESPONSE_DURATION_US though nothing is asked for ahead: it's decided again then,
+     * not after the 22 s it may hold. Not when one at a time is plenty, or two didn't come faster: each request takes a round trip.
+     */
+    synchronized boolean isDecidedSoon(long videoBitrate) {
+        return speed.isDecidedSoon(videoBitrate);
+    }
+
+    /**
+     * @return the first segment of the response asked for ahead, -1 for none
+     */
+    synchronized long getNextSequenceNumber() {
+        return next != null ? next.sequenceNumber : -1;
+    }
+
+    /**
      * Asks for the response that begins with the segment
      *
      * @param dataSpec the request for it (see SabrManifest#createLiveRequestAfter)
+     * @param size about how much of it the player will read, in bytes: the rest is only loaded if the player goes on reading
      */
-    synchronized void prefetch(int itag, long sequenceNumber, DataSpec dataSpec) {
+    synchronized void prefetch(int itag, long sequenceNumber, DataSpec dataSpec, long size) {
         DataSource dataSource = dataSourceFactory.createDataSource();
 
         if (transferListener != null) {
@@ -158,7 +176,8 @@ final class SabrVodPrefetcher {
 
         Runtime runtime = Runtime.getRuntime();
         long freeBytes = runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory());
-        Fetch fetch = new Fetch(sequenceNumber, Math.min(MAX_BYTES, freeBytes / 4), allocator);
+        long maxBytes = Math.min(size + size / 50 + BLOCK_BYTES, MAX_BYTES); // the parts' headers come on top
+        Fetch fetch = new Fetch(sequenceNumber, Math.min(maxBytes, freeBytes / 4), allocator);
         this.itag = itag;
         next = fetch;
         allocator.setTargetBufferSize(MAX_FREE_BYTES);
@@ -188,7 +207,8 @@ final class SabrVodPrefetcher {
 
     /**
      * @param segmentIndex the first segment of a response, asked for by its start
-     * @return the first segment of the response after it, the index's length when there's none
+     * @return the first segment of the response after it, the index's length when there's none. It isn't guessed: a response that holds
+     * more ends there for the player.
      */
     static int getNextResponseIndex(ChunkIndex index, int segmentIndex) {
         if (segmentIndex >= index.length) {
@@ -202,6 +222,19 @@ final class SabrVodPrefetcher {
         }
 
         return Math.min(segmentIndex + 1, index.length);
+    }
+
+    /**
+     * @return the size of the response that begins with the segment, as far as the player reads it, in bytes
+     */
+    static long getResponseSize(ChunkIndex index, int segmentIndex) {
+        long size = 0;
+
+        for (int i = segmentIndex, end = getNextResponseIndex(index, segmentIndex); i < end; i++) {
+            size += index.sizes[i];
+        }
+
+        return size;
     }
 
     /**
@@ -308,6 +341,13 @@ final class SabrVodPrefetcher {
             }
 
             return true;
+        }
+
+        /**
+         * See SabrVodPrefetcher#isDecidedSoon
+         */
+        synchronized boolean isDecidedSoon(long videoBitrate) {
+            return one.getBitrate() < videoBitrate * PLENTY && SystemClock.elapsedRealtime() >= pausedUntilMs;
         }
     }
 

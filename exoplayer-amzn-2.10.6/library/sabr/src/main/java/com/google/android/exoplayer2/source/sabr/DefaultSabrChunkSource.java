@@ -1224,19 +1224,23 @@ public class DefaultSabrChunkSource implements SabrChunkSource {
 
     /**
      * Of a video: the request for the next segment is served by its response asked for ahead, if any. While one response at a time is too
-     * slow, the one after it is asked for too (see SabrVodPrefetcher).
+     * slow, the one after it is asked for too (see SabrVodPrefetcher), and the chunk's response ends where that one begins.
      *
+     * @param seekTimeUs C#TIME_UNSET for none
      * @return the data source of the chunk's request
      */
     private DataSource maybePrefetchVod(SabrVodPrefetcher prefetcher, @Nullable ChunkExtractorWrapper extractorWrapper,
-                                        int trackType, int iTag, boolean isSeek) {
+                                        int trackType, int iTag, long seekTimeUs) {
         SabrStream stream = Assertions.checkNotNull(sabrStream);
-        MediaHeader last = !isSeek ? stream.getInitializedFormat(iTag) : null;
+        MediaHeader last = seekTimeUs == C.TIME_UNSET ? stream.getInitializedFormat(iTag) : null;
+        stream.setResponseEndMs(Long.MAX_VALUE);
 
         if (last == null || !stream.hasSegmentStartTime(iTag) || !last.hasSequenceNumber()) {
             // A seek or a start: nothing asked for ahead is for it. Its speed isn't taken, the device is busy then and reads it slower than
-            // it comes.
+            // it comes. The next response tells it, so this one ends soon.
             prefetcher.clear();
+            long startMs = seekTimeUs != C.TIME_UNSET ? seekTimeUs / 1_000 : stream.getSegmentStartTimeMs(iTag);
+            stream.setResponseEndMs(startMs + SabrVodPrefetcher.RESPONSE_DURATION_US / 1_000 + 1);
             return dataSource;
         }
 
@@ -1249,11 +1253,12 @@ public class DefaultSabrChunkSource implements SabrChunkSource {
         }
 
         long bufferedUs = index.timesUs[lastIndex + 1] - lastPlaybackPositionUs;
+        long videoBitrate = SabrVodPrefetcher.getBitrate(index, lastIndex + 1);
         int segmentIndex = SabrVodPrefetcher.getNextResponseIndex(index, lastIndex + 1);
 
         if (segmentIndex < index.length
                 && index.timesUs[segmentIndex] < lastPlaybackPositionUs + Math.min(SabrVodPrefetcher.MAX_AHEAD_US, maxBufferUs)
-                && prefetcher.isNeeded(SabrVodPrefetcher.getBitrate(index, lastIndex + 1), bufferedUs)) {
+                && prefetcher.isNeeded(videoBitrate, bufferedUs)) {
             long sequenceNumber = last.getSequenceNumber() + (long) (segmentIndex - lastIndex);
             // As if the segment before it were the newest one received. The server goes by the time asked for, its end: 2 ms too early, and
             // it sends the segment before as well (2026-12-20). Segments differ in length, so the times are the index's, rounded up.
@@ -1267,7 +1272,17 @@ public class DefaultSabrChunkSource implements SabrChunkSource {
                     Uri.parse(manifest.getRequestUrl(trackType)),
                     DataSpec.HTTP_METHOD_POST,
                     manifest.createLiveRequestAfter(trackType, before).toByteArray(),
-                    0, 0, C.LENGTH_UNSET, null, 0, sabrHeaders));
+                    0, 0, C.LENGTH_UNSET, null, 0, sabrHeaders), SabrVodPrefetcher.getResponseSize(index, segmentIndex));
+        }
+
+        long nextSequenceNumber = prefetcher.getNextSequenceNumber();
+
+        if (nextSequenceNumber != -1) { // asked for now, or before a response that broke off
+            segmentIndex = lastIndex + (int) (nextSequenceNumber - last.getSequenceNumber());
+        }
+
+        if (segmentIndex < index.length && (nextSequenceNumber != -1 || prefetcher.isDecidedSoon(videoBitrate))) {
+            stream.setResponseEndMs(index.timesUs[segmentIndex] / 1_000 - MAX_INDEX_DIFFERENCE_MS);
         }
 
         return chunkDataSource;
@@ -1630,7 +1645,7 @@ public class DefaultSabrChunkSource implements SabrChunkSource {
         // that gives none isn't asked again until a load ends (the player stalled). Also a seek retried after an answer with no media
         // (see getNextChunk): the seek's target may be the head's next segment.
         DataSource chunkDataSource = vodPrefetcher != null
-                ? maybePrefetchVod(vodPrefetcher, representationHolder.extractorWrapper, trackType, iTag, isSeek)
+                ? maybePrefetchVod(vodPrefetcher, representationHolder.extractorWrapper, trackType, iTag, seekTimeUs)
                 : maybePrefetch(trackType, iTag, isSeek);
         if (nextLiveLoadTimeMs != C.TIME_UNSET) {
             if (chunkDataSource == dataSource) {

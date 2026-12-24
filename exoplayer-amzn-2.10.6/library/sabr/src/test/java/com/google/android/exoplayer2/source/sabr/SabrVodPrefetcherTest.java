@@ -31,6 +31,7 @@ import com.google.android.exoplayer2.source.sabr.parser.ump.UMPPartId;
 import com.google.android.exoplayer2.source.sabr.protos.misc.FormatId;
 import com.google.android.exoplayer2.source.sabr.protos.videostreaming.FormatInitializationMetadata;
 import com.google.android.exoplayer2.source.sabr.protos.videostreaming.MediaHeader;
+import com.google.android.exoplayer2.source.sabr.protos.videostreaming.NextRequestPolicy;
 import com.google.android.exoplayer2.source.sabr.protos.videostreaming.StreamerContext.ClientInfo;
 import com.google.android.exoplayer2.source.sabr.protos.videostreaming.VideoPlaybackAbrRequest;
 import com.google.android.exoplayer2.testutil.FakeExtractorInput;
@@ -88,6 +89,34 @@ public class SabrVodPrefetcherTest {
     public void whatTheNextSegmentsNeedIsTakenFromTheirSizes() {
         assertEquals(8_000_000, SabrVodPrefetcher.getBitrate(index(20, 5_000, 5_000_000), 10));
         assertEquals(0, SabrVodPrefetcher.getBitrate(index(20, 5_000, 5_000_000), 20));
+    }
+
+    @Test
+    public void aResponsesSizeIsWhatThePlayerReadsOfIt() {
+        assertEquals(1_000, SabrVodPrefetcher.getResponseSize(index(20, 5_067, 1_000), 3));
+        assertEquals(2_000, SabrVodPrefetcher.getResponseSize(index(20, 5_000, 1_000), 3));
+        assertEquals(1_000, SabrVodPrefetcher.getResponseSize(index(20, 5_000, 1_000), 19));
+    }
+
+    /**
+     * A response may hold 22 s: it's ended early while the next one may have to be asked for ahead
+     */
+    @Test
+    public void itsDecidedSoonTillOneAtATimeIsPlentyOrTwoArentFaster() {
+        SabrVodPrefetcher.Speed fast = new SabrVodPrefetcher.Speed();
+        assertTrue(fast.isDecidedSoon(30_000_000)); // not known yet
+        load(fast, 85, 1);
+        assertFalse(fast.isDecidedSoon(30_000_000));
+        assertTrue(fast.isDecidedSoon(50_000_000)); // a more demanding scene
+
+        SabrVodPrefetcher.Speed slowConnection = new SabrVodPrefetcher.Speed();
+        load(slowConnection, 25, 1);
+        assertTrue(slowConnection.isDecidedSoon(30_000_000));
+        load(slowConnection, 12, 2);
+        assertFalse(slowConnection.isPrefetchNeeded(30_000_000, 20_000_000)); // tried
+        assertFalse(slowConnection.isDecidedSoon(30_000_000));
+        advance(300_000);
+        assertTrue(slowConnection.isDecidedSoon(30_000_000));
     }
 
     @Test
@@ -183,7 +212,7 @@ public class SabrVodPrefetcherTest {
     public void aFailedFetchIsAskedAgain() throws Exception {
         SabrVodPrefetcher prefetcher = new SabrVodPrefetcher(new RecordingFactory(null), null);
         RecordingDataSource upstream = new RecordingDataSource(new byte[] {9});
-        prefetcher.prefetch(ITAG, 7, spec());
+        prefetcher.prefetch(ITAG, 7, spec(), MB);
 
         DataSource dataSource = prefetcher.dataSourceFor(ITAG, 7, upstream);
         dataSource.open(spec());
@@ -308,6 +337,30 @@ public class SabrVodPrefetcherTest {
     }
 
     /**
+     * What a long response holds after that is asked for on its own, unless the player goes on reading
+     */
+    @Test
+    public void onlyWhatThePlayerWillReadIsLoadedAhead() throws Exception {
+        RecordingFactory factory = new RecordingFactory(new byte[8 * MB]);
+        SabrVodPrefetcher prefetcher = new SabrVodPrefetcher(factory, null);
+        prefetcher.prefetch(ITAG, 7, spec(), 2 * MB);
+        for (int i = 0; i < 500 && factory.sources.get(0).position < 2 * MB; i++) {
+            Thread.sleep(10);
+        }
+        Thread.sleep(100);
+        assertTrue(factory.sources.get(0).position < 2 * MB + MB / 4);
+
+        DataSource dataSource = prefetcher.dataSourceFor(ITAG, 7, new RecordingDataSource(null));
+        dataSource.open(spec());
+        byte[] buffer = new byte[MB];
+        int size = 0;
+        for (int read; (read = dataSource.read(buffer, 0, buffer.length)) != C.RESULT_END_OF_INPUT; ) {
+            size += read;
+        }
+        assertEquals(8 * MB, size);
+    }
+
+    /**
      * As when the user pauses: the player's buffer is full. It asks itself when it goes on, and that's no reason to stop the prefetch.
      */
     @Test
@@ -320,7 +373,7 @@ public class SabrVodPrefetcherTest {
         thread.start();
         awaitWaiting(thread);
 
-        advance(20_000);
+        advance(40_000);
         synchronized (fetch) {
             fetch.notifyAll(); // the test's clock doesn't wake it
         }
@@ -356,7 +409,7 @@ public class SabrVodPrefetcherTest {
     @Test
     public void aSeekDropsTheResponseGivenToAChunkThatNeverLoaded() throws Exception {
         SabrVodPrefetcher prefetcher = new SabrVodPrefetcher(new RecordingFactory(new byte[] {1}), null);
-        prefetcher.prefetch(ITAG, 7, spec());
+        prefetcher.prefetch(ITAG, 7, spec(), MB);
         RecordingDataSource upstream = new RecordingDataSource(new byte[] {9});
         DataSource dataSource = prefetcher.dataSourceFor(ITAG, 7, upstream);
 
@@ -371,7 +424,7 @@ public class SabrVodPrefetcherTest {
         SabrVodPrefetcher prefetcher = new SabrVodPrefetcher(new RecordingFactory(new byte[1]), null);
         load(prefetcher.dataSourceFor(ITAG, 5, new PacedDataSource(8 * MB, 25)));
         assertTrue(prefetcher.isNeeded(30_000_000, 0));
-        prefetcher.prefetch(ITAG, 7, spec());
+        prefetcher.prefetch(ITAG, 7, spec(), MB);
         assertFalse(prefetcher.isNeeded(30_000_000, 0));
 
         // The response before was shorter than expected
@@ -390,7 +443,7 @@ public class SabrVodPrefetcherTest {
         SabrVodPrefetcher prefetcher = new SabrVodPrefetcher(new RecordingFactory(new byte[1]), null);
         load(prefetcher.dataSourceFor(ITAG, 6, new PacedDataSource(8 * MB, 25)));
         assertTrue(prefetcher.isNeeded(30_000_000, 0));
-        prefetcher.prefetch(ITAG, 7, spec());
+        prefetcher.prefetch(ITAG, 7, spec(), MB);
 
         prefetcher.dataSourceFor(ITAG, 8, new RecordingDataSource(null));
 
@@ -424,6 +477,46 @@ public class SabrVodPrefetcherTest {
         prefetched.open(fourth.dataSpec);
         assertEquals(3, prefetched.read(new byte[16], 0, 16));
         assertEquals(1, factory.sources.size()); // 9 and 10 begin more than 30 s ahead
+    }
+
+    /**
+     * From 2026-12-23 on, the server sent 17 to 22 s in most sessions. What was asked for ahead came with the player's own response too,
+     * and was thrown away: 5 of 5 on a Sony TV.
+     */
+    @Test
+    public void aLongResponseEndsWhereTheOneAskedForAheadBegins() throws Exception {
+        RecordingFactory factory = new RecordingFactory(new byte[] {1, 2, 3});
+        SabrManifest manifest = manifest();
+        DefaultSabrChunkSource source = source(manifest, factory, 6);
+        SabrStream stream = manifest.getSabrStream(C.TRACK_TYPE_VIDEO);
+        MediaChunk third = thirdChunk(source, manifest, factory, 6_000_000);
+        assertEquals(6 * SEGMENT_MS, playerTimeMs(factory, 0)); // 7 and 8
+
+        assertEquals(6, receive(stream, 5, 6, 7, 8, 9));
+        load(loadingDataSource(third));
+
+        MediaChunk fourth = nextChunk(source, 3_000_000, 6 * SEGMENT_MS * 1_000L, Collections.singletonList(third));
+        assertTrue(loadingDataSource(fourth) instanceof SabrVodPrefetcher.PrefetchedDataSource);
+    }
+
+    /**
+     * The start's response and the next, which tells the speed: 22 s each took half a minute in a demanding scene
+     */
+    @Test
+    public void aLongResponseEndsSoonTillTheSpeedIsKnown() throws Exception {
+        SabrManifest manifest = manifest();
+        DefaultSabrChunkSource source = source(manifest, new RecordingFactory(new byte[] {1, 2, 3}), 12); // plenty
+        SabrStream stream = manifest.getSabrStream(C.TRACK_TYPE_VIDEO);
+
+        MediaChunk first = nextChunk(source, 0, 0, Collections.emptyList());
+        assertEquals(2, receive(stream, 1, 2, 3, 4, 5));
+        load(loadingDataSource(first));
+        MediaChunk second = nextChunk(source, 0, 2 * SEGMENT_MS * 1_000L, Collections.singletonList(first));
+        assertEquals(4, receive(stream, 3, 4, 5, 6, 7));
+        load(loadingDataSource(second));
+
+        nextChunk(source, 0, 4 * SEGMENT_MS * 1_000L, Arrays.asList(first, second));
+        assertEquals(9, receive(stream, 5, 6, 7, 8, 9)); // to its end
     }
 
     @Test
@@ -589,10 +682,13 @@ public class SabrVodPrefetcherTest {
 
     /**
      * The stream receives a response with these segments
+     *
+     * @return the last one the player read
      */
-    private static void receive(SabrStream sabrStream, int... sequences) throws Exception {
+    private static int receive(SabrStream sabrStream, int... sequences) throws Exception {
         FormatId formatId = FormatId.newBuilder().setItag(ITAG).build();
         ByteArrayOutputStream out = new ByteArrayOutputStream();
+        part(out, UMPPartId.NEXT_REQUEST_POLICY, NextRequestPolicy.newBuilder().setBackoffTimeMs(0).build().toByteArray());
         part(out, UMPPartId.FORMAT_INITIALIZATION_METADATA, FormatInitializationMetadata.newBuilder()
                 .setFormatId(formatId).setMimeType("video/webm; codecs=\"vp9\"").build().toByteArray());
         for (int i = 0; i < sequences.length; i++) {
@@ -609,6 +705,8 @@ public class SabrVodPrefetcherTest {
         while (input.read(buffer, 0, buffer.length) != C.RESULT_END_OF_INPUT) {
             // the segments' media
         }
+
+        return sabrStream.getInitializedFormat(ITAG).getSequenceNumber();
     }
 
     private static void part(ByteArrayOutputStream out, int partId, byte[] payload) throws Exception {
@@ -682,7 +780,7 @@ public class SabrVodPrefetcherTest {
         volatile int opened;
         volatile boolean isClosed;
         @Nullable volatile DataSpec dataSpec;
-        private int position;
+        volatile int position;
 
         RecordingDataSource(@Nullable byte[] response) {
             this.response = response;
