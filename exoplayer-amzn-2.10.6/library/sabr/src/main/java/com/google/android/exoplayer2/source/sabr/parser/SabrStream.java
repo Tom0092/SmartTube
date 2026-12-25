@@ -623,11 +623,11 @@ public class SabrStream {
     }
 
     /**
-     * See SabrProcessor#getNewestLiveHeader
+     * See SabrProcessor#getNewestHeader
      */
     @Nullable
-    public MediaHeader getNewestLiveHeader(int iTag) {
-        return processor.getNewestLiveHeader(iTag);
+    public MediaHeader getNewestHeader(int iTag) {
+        return processor.getNewestHeader(iTag);
     }
 
     public StreamerContext createStreamerContext() {

@@ -255,10 +255,10 @@ final class SabrLivePrefetcher {
 
     /**
      * Of a live seek's chunk: which segment it brings first isn't known before it comes, so the ones after it are asked for as soon as
-     * it has (see DefaultSabrChunkSource#maybePrefetch), not once the chunk is loaded. The check runs before each read, on the chunk's
-     * loading thread, till it says it's done: the extractor has parsed what was read before. Not once the load was canceled.
+     * it has (see DefaultSabrChunkSource#maybePrefetch), not once the chunk is loaded. Also of a video's start (see
+     * DefaultSabrChunkSource#prefetchDuringStart). The check runs before each read, on the chunk's loading thread, till it says it's done:
+     * the extractor has parsed what was read before. Not once the load was canceled.
      */
-    @VisibleForTesting
     static final class FirstSegmentDataSource implements DataSource {
         interface Check {
             /**

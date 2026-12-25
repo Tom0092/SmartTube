@@ -161,9 +161,28 @@ public class DefaultSabrChunkSource implements SabrChunkSource {
      * How far a segment's start in the format's index may be from its header's, to be the same segment
      */
     private static final long MAX_INDEX_DIFFERENCE_MS = 20;
+    /**
+     * A video that's opened in the middle of a segment starts with the segment if this much or more would be loaded before its first
+     * picture (see maybeStartEarlier): 1.5 to 3 s of a video the edge paces (see SabrVodPrefetcher). Of less demanding ones it's less.
+     */
+    private static final long MIN_BYTES_BEFORE_START = 6 * 1024 * 1024;
+    /**
+     * A video opened less than this after it was played, less than this from there, is loaded again, e.g. as the playback stalled or in
+     * another quality: it goes on where it was
+     */
+    private static final long MAX_RELOAD_MS = 180_000;
+    private static final long MAX_RELOAD_DISTANCE_US = 60_000_000;
+    /**
+     * The period seeks to the earlier start at once: past this, the start is the one asked for
+     */
+    private static final long MAX_EARLIER_START_WAIT_MS = 1_000;
     @Nullable private static volatile LiveHeadWaitListener liveHeadWaitListener;
     @Nullable private static volatile TrackEndListener trackEndListener;
     private static volatile long maxBufferUs = Long.MAX_VALUE;
+    /**
+     * The video that loaded its picture last, by any player
+     */
+    @Nullable private static volatile LastPlayed lastPlayed;
     private final LoaderErrorThrower manifestLoaderErrorThrower;
     private final int[] adaptationSetIndices;
     private final int trackType;
@@ -224,6 +243,23 @@ public class DefaultSabrChunkSource implements SabrChunkSource {
      * Of a video, null otherwise (see SabrVodPrefetcher)
      */
     @Nullable private SabrVodPrefetcher vodPrefetcher;
+    /**
+     * When this source was made (see maybeStartEarlier)
+     */
+    @Nullable private final LastPlayed playedBefore = lastPlayed;
+    /**
+     * Where the playback starts is settled: only an opened video's start is moved, and only once (see maybeStartEarlier)
+     */
+    private boolean isStartSettled;
+    /**
+     * The earlier start the period seeks to, C#TIME_UNSET for none (see takeEarlierStartUs)
+     */
+    private long earlierStartUs = C.TIME_UNSET;
+    /**
+     * The start asked for instead of it, and how long the period is waited for (elapsed realtime)
+     */
+    private long askedStartUs = C.TIME_UNSET;
+    private long earlierStartEndMs;
     private long lastPlaybackPositionUs;
     /**
      * Of the session the last chunk's request was made with (see SabrManifest#getSessionId): a track loads one chunk at a time, so
@@ -646,6 +682,9 @@ public class DefaultSabrChunkSource implements SabrChunkSource {
         //}
 
         long seekTimeUs = queue.isEmpty() ? loadPositionUs : C.TIME_UNSET;
+        if (seekTimeUs != C.TIME_UNSET && maybeStartEarlier(representationHolder, seekTimeUs)) {
+            return;
+        }
         if (queue.isEmpty()) {
             nextLiveLoadTimeMs = C.TIME_UNSET; // a seek asks for another time, at once
         }
@@ -682,10 +721,93 @@ public class DefaultSabrChunkSource implements SabrChunkSource {
                         seekTimeUs);
     }
 
+    /**
+     * A video opened in the middle of a segment, e.g. where it was left, starts with the segment. The server sends whole segments only:
+     * what's before the position asked for is loaded first and never shown. Of a demanding video that isn't cached (see
+     * SabrVodPrefetcher), the first picture took 5 s from a segment's beginning and 12 s from near its end (39 starts, 2026-12-25).
+     * <p>
+     * Only once: a skipped part (SponsorBlock) that begins in the segment would else be skipped to again and again. Nor when the video is
+     * loaded again: one that stalls at the same place each time would never get past it.
+     *
+     * @return whether the period seeks to the earlier start: no media is asked for before (see takeEarlierStartUs)
+     */
+    private boolean maybeStartEarlier(RepresentationHolder representationHolder, long positionUs) {
+        if (earlierStartUs != C.TIME_UNSET) { // not taken yet
+            if (positionUs == askedStartUs && SystemClock.elapsedRealtime() < earlierStartEndMs) {
+                return true;
+            }
+
+            earlierStartUs = C.TIME_UNSET;
+            return false;
+        }
+
+        ChunkIndex index = getChunkIndex(representationHolder.extractorWrapper);
+
+        if (isStartSettled || trackType != C.TRACK_TYPE_VIDEO || sabrStream == null || manifest.isLive() || index == null
+                || index.length == 0) {
+            return false;
+        }
+
+        FormatId formatId = formatSelector.getSelectedFormatId();
+
+        if (formatId != null && sabrStream.getNewestHeader(formatId.getItag()) != null) {
+            isStartSettled = true; // it may play already
+            return false;
+        }
+
+        int segmentIndex = index.getChunkIndex(positionUs);
+        long segmentStartUs = index.timesUs[segmentIndex];
+        long bytesBefore = index.durationsUs[segmentIndex] > 0
+                ? (long) (index.sizes[segmentIndex] * Math.min(1d, (double) (positionUs - segmentStartUs) / index.durationsUs[segmentIndex]))
+                : 0;
+
+        if (bytesBefore < MIN_BYTES_BEFORE_START || playedBefore != null && playedBefore.isReloaded(manifest.getVideoId(), positionUs)) {
+            return false;
+        }
+
+        isStartSettled = true;
+        askedStartUs = positionUs;
+        // In whole ms, rounded up: asked for a little before the segment, the server sends the one before too
+        earlierStartUs = (segmentStartUs + 999) / 1_000 * 1_000;
+        earlierStartEndMs = SystemClock.elapsedRealtime() + MAX_EARLIER_START_WAIT_MS;
+        Log.d(TAG, "Starting at " + C.usToMs(earlierStartUs) + " ms, with the segment, instead of " + C.usToMs(positionUs) + " ms");
+
+        return true;
+    }
+
+    @Override
+    public long takeEarlierStartUs() {
+        long startUs = earlierStartUs;
+        earlierStartUs = C.TIME_UNSET;
+
+        return startUs;
+    }
+
+    private static final class LastPlayed {
+        private final String videoId;
+        private final long positionUs;
+        private final long timeMs;
+
+        LastPlayed(String videoId, long positionUs) {
+            this.videoId = videoId;
+            this.positionUs = positionUs;
+            timeMs = SystemClock.elapsedRealtime();
+        }
+
+        boolean isReloaded(@Nullable String videoId, long positionUs) {
+            return this.videoId.equals(videoId) && SystemClock.elapsedRealtime() - timeMs < MAX_RELOAD_MS
+                    && Math.abs(positionUs - this.positionUs) < MAX_RELOAD_DISTANCE_US;
+        }
+    }
+
     @Override
     public void onChunkLoadCompleted(Chunk chunk) {
         if (chunk instanceof SessionWaitChunk) {
             return; // it made no request
+        }
+
+        if (chunk instanceof MediaChunk) {
+            isStartSettled = true;
         }
 
         if (chunk instanceof InitializationChunk) {
@@ -1175,7 +1297,7 @@ public class DefaultSabrChunkSource implements SabrChunkSource {
                                               int bitrate) {
         SabrStream stream = Assertions.checkNotNull(sabrStream);
         // Its header, read before its media: the segment ended only at its MEDIA_END, about when the player asks for the next itself
-        MediaHeader first = stream.getNewestLiveHeader(iTag);
+        MediaHeader first = stream.getNewestHeader(iTag);
 
         if (first == null || !first.hasSequenceNumber()) {
             return false;
@@ -1236,12 +1358,23 @@ public class DefaultSabrChunkSource implements SabrChunkSource {
         stream.setResponseEndMs(Long.MAX_VALUE);
 
         if (last == null || !stream.hasSegmentStartTime(iTag) || !last.hasSequenceNumber()) {
-            // A seek or a start: nothing asked for ahead is for it. Its speed isn't taken, the device is busy then and reads it slower than
-            // it comes. The next response tells it, so this one ends soon.
+            // A seek or a start: nothing asked for ahead is for it. Its speed isn't taken for one alone, the device is busy then and reads
+            // it slower than it comes. The next response tells it, so this one ends soon. If it's too slow for the video even so, the next
+            // one is asked for while it loads.
             prefetcher.clear();
             long startMs = seekTimeUs != C.TIME_UNSET ? seekTimeUs / 1_000 : stream.getSegmentStartTimeMs(iTag);
             stream.setResponseEndMs(startMs + SabrVodPrefetcher.RESPONSE_DURATION_US / 1_000 + 1);
-            return dataSource;
+            ChunkIndex index = getChunkIndex(extractorWrapper);
+
+            if (index == null || index.length == 0) {
+                return dataSource;
+            }
+
+            SabrManifest manifest = this.manifest;
+            long endUs = startMs * 1_000 + Math.min(SabrVodPrefetcher.MAX_AHEAD_US, maxBufferUs);
+
+            return prefetcher.dataSourceForStart(dataSource, SabrVodPrefetcher.getBitrate(index, index.getChunkIndex(startMs * 1_000)),
+                    start -> prefetchDuringStart(prefetcher, start, manifest, stream, index, trackType, iTag, endUs));
         }
 
         DataSource chunkDataSource = prefetcher.dataSourceFor(iTag, last.getSequenceNumber() + 1L, dataSource);
@@ -1259,20 +1392,7 @@ public class DefaultSabrChunkSource implements SabrChunkSource {
         if (segmentIndex < index.length
                 && index.timesUs[segmentIndex] < lastPlaybackPositionUs + Math.min(SabrVodPrefetcher.MAX_AHEAD_US, maxBufferUs)
                 && prefetcher.isNeeded(videoBitrate, bufferedUs)) {
-            long sequenceNumber = last.getSequenceNumber() + (long) (segmentIndex - lastIndex);
-            // As if the segment before it were the newest one received. The server goes by the time asked for, its end: 2 ms too early, and
-            // it sends the segment before as well (2026-12-20). Segments differ in length, so the times are the index's, rounded up.
-            long beforeStartMs = index.timesUs[segmentIndex - 1] / 1_000;
-            MediaHeader before = last.toBuilder()
-                    .setSequenceNumber((int) (sequenceNumber - 1))
-                    .setStartMs(beforeStartMs)
-                    .setDurationMs((index.timesUs[segmentIndex] + 999) / 1_000 - beforeStartMs)
-                    .build();
-            prefetcher.prefetch(iTag, sequenceNumber, new DataSpec(
-                    Uri.parse(manifest.getRequestUrl(trackType)),
-                    DataSpec.HTTP_METHOD_POST,
-                    manifest.createLiveRequestAfter(trackType, before).toByteArray(),
-                    0, 0, C.LENGTH_UNSET, null, 0, sabrHeaders), SabrVodPrefetcher.getResponseSize(index, segmentIndex));
+            prefetchResponse(prefetcher, manifest, index, trackType, iTag, last, lastIndex, segmentIndex);
         }
 
         long nextSequenceNumber = prefetcher.getNextSequenceNumber();
@@ -1286,6 +1406,61 @@ public class DefaultSabrChunkSource implements SabrChunkSource {
         }
 
         return chunkDataSource;
+    }
+
+    /**
+     * On the chunk's loading thread, while the first response after a start or a seek comes too slowly (see
+     * SabrVodPrefetcher#dataSourceForStart): asks for the segment after the one being read, and ends the response there
+     *
+     * @param endUs nothing from there on is asked for
+     * @return whether it's done
+     */
+    private boolean prefetchDuringStart(SabrVodPrefetcher prefetcher, Object start, SabrManifest manifest, SabrStream stream,
+                                        ChunkIndex index, int trackType, int iTag, long endUs) {
+        MediaHeader reading = stream.getNewestHeader(iTag);
+
+        if (reading == null || !reading.hasSequenceNumber()) {
+            return false; // it hasn't come yet
+        }
+
+        int readingIndex = getSegmentIndex(index, reading);
+        int segmentIndex = readingIndex + 1;
+
+        if (readingIndex == C.INDEX_UNSET || segmentIndex >= index.length || index.timesUs[segmentIndex] >= endUs) {
+            return true;
+        }
+
+        synchronized (prefetcher) { // another seek sets the next response's end after this one's
+            if (prefetcher.isStart(start)) {
+                stream.setResponseEndMs(index.timesUs[segmentIndex] / 1_000 - MAX_INDEX_DIFFERENCE_MS);
+                prefetchResponse(prefetcher, manifest, index, trackType, iTag, reading, readingIndex, segmentIndex);
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Asks for the response that begins with a segment
+     *
+     * @param known a segment's header, and where it is in the index
+     */
+    private void prefetchResponse(SabrVodPrefetcher prefetcher, SabrManifest manifest, ChunkIndex index, int trackType, int iTag,
+                                  MediaHeader known, int knownIndex, int segmentIndex) {
+        long sequenceNumber = known.getSequenceNumber() + (long) (segmentIndex - knownIndex);
+        // As if the segment before it were the newest one received. The server goes by the time asked for, its end: 2 ms too early, and
+        // it sends the segment before as well (2026-12-20). Segments differ in length, so the times are the index's, rounded up.
+        long beforeStartMs = index.timesUs[segmentIndex - 1] / 1_000;
+        MediaHeader before = known.toBuilder()
+                .setSequenceNumber((int) (sequenceNumber - 1))
+                .setStartMs(beforeStartMs)
+                .setDurationMs((index.timesUs[segmentIndex] + 999) / 1_000 - beforeStartMs)
+                .build();
+        prefetcher.prefetch(iTag, sequenceNumber, new DataSpec(
+                Uri.parse(manifest.getRequestUrl(trackType)),
+                DataSpec.HTTP_METHOD_POST,
+                manifest.createLiveRequestAfter(trackType, before).toByteArray(),
+                0, 0, C.LENGTH_UNSET, null, 0, sabrHeaders), SabrVodPrefetcher.getResponseSize(index, segmentIndex));
     }
 
     /**
@@ -1640,6 +1815,10 @@ public class DefaultSabrChunkSource implements SabrChunkSource {
             clearVodPrefetch();
         }
         chunkSessionId = sessionId;
+
+        if (trackType == C.TRACK_TYPE_VIDEO && !manifest.isLive() && manifest.getVideoId() != null) {
+            lastPlayed = new LastPlayed(manifest.getVideoId(), isSeek ? seekTimeUs : lastPlaybackPositionUs);
+        }
 
         // A live stream at its head: the next segment doesn't exist yet. The chunk is loaded now, its request waits: a chunk source
         // that gives none isn't asked again until a load ends (the player stalled). Also a seek retried after an answer with no media

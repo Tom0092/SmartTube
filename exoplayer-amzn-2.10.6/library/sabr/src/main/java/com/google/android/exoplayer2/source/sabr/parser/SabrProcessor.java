@@ -79,10 +79,10 @@ public class SabrProcessor {
     private final Set<Integer> sabrContextsToSend;
     private final Map<Integer, MediaHeader> initializedFormats;
     /**
-     * Of a live stream, the newest media segment's header of each format as soon as it's read, its media still to come, with its
-     * start and duration (estimated when the header has none). Cleared by a reset (a seek). See getNewestLiveHeader.
+     * The newest media segment's header of each format as soon as it's read, its media still to come, with its start and duration (a
+     * live stream's is estimated when the header has none). Cleared by a reset (a seek). See getNewestHeader.
      */
-    private final Map<Integer, MediaHeader> newestLiveHeaders = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<Integer, MediaHeader> newestHeaders = new java.util.concurrent.ConcurrentHashMap<>();
     /**
      * Of the response being read, the first media segment's header of each format that ended in it: a response can bring several
      * segments (0FGP15AC: a resume at 0:38 had its video chunk "from 0:42.5", its last segment's start). Cleared as a response begins
@@ -237,11 +237,11 @@ public class SabrProcessor {
                     String.format("Cannot determine duration of segment %s (media_header=%s)", sequenceNumber, mediaHeader));
         }
 
-        // Known before its media: a live seek's prefetch goes on from it at once (initializedFormats has it only at its MEDIA_END)
+        // Known before its media: a seek's prefetch goes on from it at once (initializedFormats has it only at its MEDIA_END)
         boolean hasStart = mediaHeader.hasStartMs() || timeRange != null && timeRange.hasStartTicks() && timeRange.hasTimescale();
 
-        if (isLive() && !isInitSegment && hasStart) {
-            newestLiveHeaders.put(mediaHeader.getItag(), mediaHeader.toBuilder()
+        if (!isInitSegment && hasStart) {
+            newestHeaders.put(mediaHeader.getItag(), mediaHeader.toBuilder()
                     .setStartMs(startMs)
                     .setDurationMs(durationMs)
                     .build());
@@ -870,8 +870,8 @@ public class SabrProcessor {
      * null for none
      */
     @Nullable
-    public MediaHeader getNewestLiveHeader(int iTag) {
-        return newestLiveHeaders.get(iTag);
+    public MediaHeader getNewestHeader(int iTag) {
+        return newestHeaders.get(iTag);
     }
 
     /**
@@ -887,7 +887,7 @@ public class SabrProcessor {
     }
 
     public void reset(int iTag) {
-        newestLiveHeaders.remove(iTag);
+        newestHeaders.remove(iTag);
         responseFirstHeaders.remove(iTag);
         MediaHeader mediaHeader = initializedFormats.get(iTag);
 

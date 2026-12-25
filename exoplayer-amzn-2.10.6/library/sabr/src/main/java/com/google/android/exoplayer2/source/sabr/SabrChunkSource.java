@@ -19,6 +19,7 @@ import android.os.SystemClock;
 
 import androidx.annotation.Nullable;
 
+import com.google.android.exoplayer2.C;
 import com.google.android.exoplayer2.Format;
 import com.google.android.exoplayer2.source.chunk.ChunkSource;
 import com.google.android.exoplayer2.source.sabr.PlayerEmsgHandler.PlayerTrackEmsgHandler;
@@ -79,6 +80,14 @@ public interface SabrChunkSource extends ChunkSource {
    * @param trackSelection The new track selection instance. Must be equivalent to the previous one.
    */
   void updateTrackSelection(TrackSelection trackSelection);
+
+  /**
+   * Where the playback should start instead of where it was asked to, a little before that. The source gives no media chunk till the
+   * period has sought there.
+   *
+   * @return in microseconds, told once. {@link C#TIME_UNSET} for where it was asked to.
+   */
+  long takeEarlierStartUs();
 
   /** Called once the stream that used the source is released: nothing is asked of it any more. */
   void release();

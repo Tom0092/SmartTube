@@ -57,6 +57,16 @@ final class SabrVodPrefetcher {
      */
     private static final float MIN_GAIN = 1.2f;
     /**
+     * The first response after a start or a seek is too slow when it comes less than this many times faster than the video plays: the
+     * next one is asked for while it loads. Not at PLENTY: two at a time would only delay the first picture of a video that comes fast.
+     */
+    private static final float START_MARGIN = 1.3f;
+    /**
+     * As MIN_GAIN, over the first response's speed, which is 60 to 75% of a later one's as the device is busy then: 2.4 to 2.8 times when
+     * each is paced (2026-12-25), at most 1.7 times when the connection is the limit
+     */
+    private static final float MIN_START_GAIN = 1.8f;
+    /**
      * After two at a time didn't come faster, or after a response asked for ahead that failed or wasn't needed (see dataSourceFor)
      */
     private static final long PAUSE_MS = 300_000;
@@ -96,6 +106,10 @@ final class SabrVodPrefetcher {
      */
     @Nullable private Fetch next;
     @Nullable private Fetch current;
+    /**
+     * Of the last start or seek, null once it's over (see clear)
+     */
+    @Nullable private Object start;
 
     SabrVodPrefetcher(DataSource.Factory dataSourceFactory, @Nullable TransferListener transferListener) {
         this.dataSourceFactory = dataSourceFactory;
@@ -113,6 +127,7 @@ final class SabrVodPrefetcher {
         }
 
         current = null;
+        start = null;
 
         if (next != null && next.sequenceNumber <= sequenceNumber) {
             if (next.sequenceNumber == sequenceNumber) {
@@ -131,9 +146,40 @@ final class SabrVodPrefetcher {
             allocator.reset(); // nothing is asked for ahead any more, or not yet
         }
 
-        DataSource metered = new MeteredDataSource(upstream, speed);
+        DataSource metered = new MeteredDataSource(upstream, speed, false);
 
         return current != null ? new PrefetchedDataSource(current, metered) : metered;
+    }
+
+    /**
+     * The player's first request after a start or a seek, which nothing asked for ahead is for (see clear)
+     *
+     * @param videoBitrate what the next segments need (see getBitrate)
+     * @param prefetch asks for the response after it, on the chunk's loading thread, once it's found to come too slowly (see isStart).
+     * Returns false to be run again before the next read.
+     */
+    synchronized DataSource dataSourceForStart(DataSource upstream, long videoBitrate, StartPrefetch prefetch) {
+        Object start = new Object();
+        this.start = start;
+        speed.clearStart();
+
+        return new SabrLivePrefetcher.FirstSegmentDataSource(new MeteredDataSource(upstream, speed, true),
+                () -> speed.isStartSlow(videoBitrate) && prefetch.run(start));
+    }
+
+    interface StartPrefetch {
+        /**
+         * @param start see SabrVodPrefetcher#isStart
+         * @return whether it's done
+         */
+        boolean run(Object start);
+    }
+
+    /**
+     * @return whether the player still loads this start's response: its thread may go on for a moment after another seek
+     */
+    synchronized boolean isStart(Object start) {
+        return start == this.start;
     }
 
     /**
@@ -201,6 +247,7 @@ final class SabrVodPrefetcher {
             next = null;
         }
 
+        start = null;
         allocator.reset();
         itag = -1;
     }
@@ -259,6 +306,11 @@ final class SabrVodPrefetcher {
     static final class Speed {
         private final Rate one = new Rate();
         private final Rate two = new Rate();
+        /**
+         * The first response after a start or a seek alone: the device is busy then and reads it slower than it comes
+         */
+        private final Rate start = new Rate();
+        @Nullable private Object startSource;
         private int loadingCount;
         private long updatedMs;
         private long pausedUntilMs;
@@ -299,7 +351,7 @@ final class SabrVodPrefetcher {
             long nowMs = SystemClock.elapsedRealtime();
 
             if (loadingCount > 0) {
-                (loadingCount == 1 ? one : two).add(bytes, nowMs - updatedMs);
+                (loadingCount > 1 ? two : startSource != null ? start : one).add(bytes, nowMs - updatedMs);
             }
 
             updatedMs = nowMs;
@@ -308,6 +360,34 @@ final class SabrVodPrefetcher {
         synchronized void onEnd() {
             onRead(0);
             loadingCount--;
+        }
+
+        synchronized void clearStart() {
+            start.clear();
+        }
+
+        /**
+         * @param source loads the first response after a start or a seek from now on
+         */
+        synchronized void onStartBegan(Object source) {
+            onRead(0);
+            startSource = source;
+        }
+
+        synchronized void onStartEnded(Object source) {
+            if (source == startSource) { // not another seek's already
+                onRead(0);
+                startSource = null;
+            }
+        }
+
+        /**
+         * See SabrVodPrefetcher#dataSourceForStart
+         */
+        synchronized boolean isStartSlow(long videoBitrate) {
+            long startBitrate = start.getBitrate();
+
+            return startBitrate != 0 && startBitrate < videoBitrate * START_MARGIN && SystemClock.elapsedRealtime() >= pausedUntilMs;
         }
 
         /**
@@ -324,7 +404,15 @@ final class SabrVodPrefetcher {
             long oneBitrate = one.getBitrate();
             long twoBitrate = two.getBitrate();
 
-            if (oneBitrate == 0 || oneBitrate >= videoBitrate * PLENTY || SystemClock.elapsedRealtime() < pausedUntilMs) {
+            if (oneBitrate == 0) {
+                // Two at a time since the start: it goes on if they add up. Else one alone is measured first.
+                long startBitrate = start.getBitrate();
+
+                return startBitrate != 0 && twoBitrate >= startBitrate * MIN_START_GAIN && twoBitrate / 2 < videoBitrate * PLENTY
+                        && SystemClock.elapsedRealtime() >= pausedUntilMs;
+            }
+
+            if (oneBitrate >= videoBitrate * PLENTY || SystemClock.elapsedRealtime() < pausedUntilMs) {
                 return false;
             }
 
@@ -354,11 +442,16 @@ final class SabrVodPrefetcher {
     private static final class MeteredDataSource implements DataSource {
         private final DataSource upstream;
         private final Speed speed;
+        private final boolean isStart;
         private boolean isLoading;
 
-        MeteredDataSource(DataSource upstream, Speed speed) {
+        /**
+         * @param isStart the first response after a start or a seek
+         */
+        MeteredDataSource(DataSource upstream, Speed speed, boolean isStart) {
             this.upstream = upstream;
             this.speed = speed;
+            this.isStart = isStart;
         }
 
         @Override
@@ -369,6 +462,9 @@ final class SabrVodPrefetcher {
         @Override
         public long open(DataSpec dataSpec) throws IOException {
             long length = upstream.open(dataSpec);
+            if (isStart) {
+                speed.onStartBegan(this);
+            }
             speed.onStart();
             isLoading = true;
 
@@ -392,6 +488,9 @@ final class SabrVodPrefetcher {
             if (isLoading) {
                 isLoading = false;
                 speed.onEnd();
+                if (isStart) {
+                    speed.onStartEnded(this);
+                }
             }
         }
 
@@ -438,7 +537,7 @@ final class SabrVodPrefetcher {
         }
 
         void load(DataSource upstream, DataSpec dataSpec, Speed speed) {
-            DataSource dataSource = new MeteredDataSource(upstream, speed);
+            DataSource dataSource = new MeteredDataSource(upstream, speed, false);
             long startMs = SystemClock.elapsedRealtime();
             IOException failure = null;
 

@@ -174,6 +174,14 @@ final class SabrMediaPeriod
             eventDispatcher.readingStarted();
             notifiedReadingStarted = true;
         }
+        for (ChunkSampleStream<SabrChunkSource> sampleStream : sampleStreams) {
+            long startUs = sampleStream.getChunkSource().takeEarlierStartUs();
+            if (startUs != C.TIME_UNSET) {
+                seekToUs(startUs); // all tracks
+                callback.onContinueLoadingRequested(this);
+                return startUs;
+            }
+        }
         return C.TIME_UNSET;
     }
 
