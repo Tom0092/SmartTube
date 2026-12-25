@@ -30,7 +30,7 @@ import java.util.Map;
  * stalled. Each connection is paced on its own, so two responses at a time add up if they don't share one (see ExoMediaSourceFactory).
  * A third brought nothing more in a simulation with the scenes of 40 videos (2026-12-22).<br/>
  * When the connection itself is the limit they don't add up, and the segment needed first only comes later. So it's tried, and goes on if
- * the two came faster than one alone (see Speed).<br/>
+ * the two came faster than one alone (see Speed). Once it's clear that they don't, the one asked for ahead waits for the player's own.<br/>
  * The segments are big (10 to 25 MB): the player reads a response while it's still coming, and what's read is freed.<br/>
  * Used on the playback thread.
  */
@@ -67,6 +67,11 @@ final class SabrVodPrefetcher {
      */
     private static final float MIN_START_GAIN = 1.8f;
     /**
+     * Below it, two at a time clearly only share the connection: 97% of paced ones are above after 2 s (in a simulation). In between it's
+     * decided once one alone was measured.
+     */
+    private static final float MAX_SHARED_START_GAIN = 1.5f;
+    /**
      * After two at a time didn't come faster, or after a response asked for ahead that failed or wasn't needed (see dataSourceFor)
      */
     private static final long PAUSE_MS = 300_000;
@@ -91,6 +96,10 @@ final class SabrVodPrefetcher {
      * while an easy scene after it is there in 5 s. A paused player's buffer is full, and the server wouldn't keep the connection.
      */
     private static final long MAX_HOLD_MS = 40_000;
+    /**
+     * How often a response that lets the player's own go first looks whether that's loaded
+     */
+    private static final long TURN_CHECK_MS = 100;
     /**
      * The player waits for the next bytes of a response asked for ahead at most this long: a read times out after 4 s (see
      * ExoMediaSourceFactory)
@@ -432,6 +441,22 @@ final class SabrVodPrefetcher {
         }
 
         /**
+         * @return whether the two that load now only take from each other: the segment needed first comes later, for nothing. On a connection
+         * of 22 Mbit/s, stalls took 2 to 4 s longer (2026-12-25), and after long ones the app loads the video again.
+         */
+        synchronized boolean isShared() {
+            long oneBitrate = one.getBitrate();
+            long twoBitrate = two.getBitrate();
+
+            return loadingCount > 1 && twoBitrate != 0
+                    && twoBitrate < (oneBitrate != 0 ? oneBitrate * MIN_GAIN : start.getBitrate() * MAX_SHARED_START_GAIN);
+        }
+
+        synchronized boolean isLoading() {
+            return loadingCount > 0;
+        }
+
+        /**
          * See SabrVodPrefetcher#isDecidedSoon
          */
         synchronized boolean isDecidedSoon(long videoBitrate) {
@@ -526,6 +551,10 @@ final class SabrVodPrefetcher {
         private final ArrayDeque<Allocation> blocks = new ArrayDeque<>();
         private long size;
         private long position;
+        /**
+         * The player's request was given it
+         */
+        private boolean isAsked;
         private boolean isDone;
         private boolean isCanceled;
         @Nullable private IOException error;
@@ -552,6 +581,10 @@ final class SabrVodPrefetcher {
                     if (isFull()) {
                         speed.onEnd(); // it isn't loading while it waits
                         awaitRoom();
+                        speed.onStart();
+                    } else if (!isAsked() && speed.isShared()) {
+                        speed.onEnd();
+                        awaitTurn(speed);
                         speed.onStart();
                     }
                 }
@@ -616,6 +649,25 @@ final class SabrVodPrefetcher {
             }
         }
 
+        private synchronized boolean isAsked() {
+            return isAsked;
+        }
+
+        /**
+         * Till the player's own response is loaded, or the player reads this one. What came is kept.
+         */
+        private synchronized void awaitTurn(Speed speed) {
+            long endMs = SystemClock.elapsedRealtime() + MAX_HOLD_MS;
+
+            try {
+                while (!isAsked && !isCanceled && speed.isLoading() && SystemClock.elapsedRealtime() < endMs) {
+                    wait(TURN_CHECK_MS);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
         @VisibleForTesting
         synchronized void finish(@Nullable IOException failure) {
             error = failure;
@@ -648,6 +700,8 @@ final class SabrVodPrefetcher {
          * @return false when it failed (also halfway) or nothing came in time: nothing was read yet, so the player can ask itself
          */
         synchronized boolean awaitStart() throws InterruptedIOException {
+            isAsked = true;
+            notifyAll();
             awaitBytes();
 
             return size > position && error == null && !isCanceled;

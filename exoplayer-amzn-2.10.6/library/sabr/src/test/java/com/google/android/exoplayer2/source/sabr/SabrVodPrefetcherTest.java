@@ -365,6 +365,92 @@ public class SabrVodPrefetcherTest {
      * As when the user pauses: the player's buffer is full. It asks itself when it goes on, and that's no reason to stop the prefetch.
      */
     @Test
+    public void twoResponsesThatOnlyShareTheConnectionAreTold() {
+        SabrVodPrefetcher.Speed speed = new SabrVodPrefetcher.Speed();
+        load(speed, 22, 1);
+        assertFalse(isShared(speed, 11, 1_900)); // not known yet
+        assertTrue(isShared(speed, 11, 200));
+        assertFalse(speed.isShared()); // one that loads alone goes on
+
+        SabrVodPrefetcher.Speed paced = new SabrVodPrefetcher.Speed();
+        load(paced, 22, 1);
+        assertFalse(isShared(paced, 15, 2_500));
+    }
+
+    @Test
+    public void afterAStartOnlyWhatsClearIsShared() {
+        SabrVodPrefetcher.Speed speed = new SabrVodPrefetcher.Speed();
+        assertFalse(isShared(speed, 11, 2_500)); // nothing to compare with
+
+        speed = new SabrVodPrefetcher.Speed();
+        loadStart(speed, 20, 0);
+        assertTrue(isShared(speed, 11, 2_500));
+
+        speed = new SabrVodPrefetcher.Speed();
+        loadStart(speed, 14, 0);
+        assertFalse(isShared(speed, 11, 2_500)); // the device may have been busy
+    }
+
+    @Test
+    public void aResponseThatOnlySlowsDownThePlayersWaitsForIt() throws Exception {
+        SabrVodPrefetcher.Fetch fetch = new SabrVodPrefetcher.Fetch(7, 32 * MB, allocator());
+        SabrVodPrefetcher.Speed speed = new SabrVodPrefetcher.Speed();
+        RecordingDataSource upstream = new PacedDataSource(8 * MB, 22);
+        load(speed, 22, 1);
+        speed.onStart(); // the player's own
+        Thread thread = new Thread(() -> fetch.load(upstream, spec(), speed));
+        thread.start();
+        awaitWaiting(thread);
+        assertEquals(5.5f, upstream.position / (float) MB, .5f); // 2 s
+
+        speed.onEnd();
+
+        thread.join(5_000);
+        assertFalse(thread.isAlive());
+        assertEquals(8 * MB, upstream.position);
+        assertEquals(1, upstream.opened);
+    }
+
+    @Test
+    public void aResponseThePlayerReadsDoesntWait() throws Exception {
+        SabrVodPrefetcher.Fetch fetch = new SabrVodPrefetcher.Fetch(7, 32 * MB, allocator());
+        SabrVodPrefetcher.Speed speed = new SabrVodPrefetcher.Speed();
+        RecordingDataSource upstream = new PacedDataSource(8 * MB, 22);
+        load(speed, 22, 1);
+        speed.onStart(); // the one after it
+        Thread thread = new Thread(() -> fetch.load(upstream, spec(), speed));
+        thread.start();
+        awaitWaiting(thread);
+
+        assertTrue(fetch.awaitStart());
+
+        thread.join(5_000);
+        assertFalse(thread.isAlive());
+        assertEquals(8 * MB, upstream.position);
+    }
+
+    @Test
+    public void aResponseThatWaitsForThePlayersEndsWithASeek() throws Exception {
+        SabrVodPrefetcher.Fetch fetch = new SabrVodPrefetcher.Fetch(7, 32 * MB, allocator());
+        SabrVodPrefetcher.Speed speed = new SabrVodPrefetcher.Speed();
+        RecordingDataSource upstream = new PacedDataSource(8 * MB, 22);
+        load(speed, 22, 1);
+        speed.onStart();
+        Thread thread = new Thread(() -> fetch.load(upstream, spec(), speed));
+        thread.start();
+        awaitWaiting(thread);
+
+        fetch.cancel();
+
+        thread.join(5_000);
+        assertFalse(thread.isAlive());
+        assertTrue(upstream.isClosed);
+        assertTrue(upstream.position < 8 * MB);
+        speed.onEnd();
+        assertFalse(speed.isLoading());
+    }
+
+    @Test
     public void aFullResponseIsDroppedWhenThePlayerDoesntRead() throws Exception {
         DefaultAllocator allocator = allocator();
         SabrVodPrefetcher.Fetch fetch = new SabrVodPrefetcher.Fetch(7, MB, allocator);
@@ -850,6 +936,25 @@ public class SabrVodPrefetcherTest {
         if (nextMbits > 0) {
             speed.onEnd();
         }
+    }
+
+    /**
+     * Two responses load at the same time
+     *
+     * @param mbits each one's speed
+     * @return what's told at the end, while both still load
+     */
+    private static boolean isShared(SabrVodPrefetcher.Speed speed, int mbits, int durationMs) {
+        speed.onStart();
+        speed.onStart();
+        for (int ms = 0; ms < durationMs; ms += 100) {
+            advance(100);
+            speed.onRead(2 * mbits * 100_000 / 8);
+        }
+        boolean isShared = speed.isShared();
+        speed.onEnd();
+        speed.onEnd();
+        return isShared;
     }
 
     private static void load(DataSource dataSource) {
